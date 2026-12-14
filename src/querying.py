@@ -1,5 +1,5 @@
 from .ingestion import DocumentProcessor
-from .llm_providers import get_llm_provider, LLMProvider
+from .llm_providers import get_llm_provider, LLMProvider, _llm_timeout_seconds
 import re
 import os
 import json
@@ -111,6 +111,11 @@ try:
     _ollama_available = True
 except ImportError:
     _ollama_available = False
+
+
+def _ollama_chat(**kwargs):
+    """ollama.chat with a request timeout (the module-level helper never times out)."""
+    return ollama.Client(timeout=_llm_timeout_seconds()).chat(**kwargs)
 
 
 class QueryCache:
@@ -429,7 +434,7 @@ class KnowledgeAssistant:
             try:
                 if stream:
                     response_text = ""
-                    stream_resp = ollama.chat(
+                    stream_resp = _ollama_chat(
                         model=self.llm_model,
                         messages=messages,
                         stream=True,
@@ -439,7 +444,7 @@ class KnowledgeAssistant:
                         if 'message' in chunk and 'content' in chunk['message']:
                             response_text += chunk['message']['content']
                     return response_text.strip()
-                response = ollama.chat(
+                response = _ollama_chat(
                     model=self.llm_model,
                     messages=messages,
                     stream=False,
@@ -488,7 +493,7 @@ class KnowledgeAssistant:
         # Fallback to direct Ollama
         if _ollama_available:
             try:
-                stream = ollama.chat(
+                stream = _ollama_chat(
                     model=self.llm_model,
                     messages=messages,
                     stream=True,

@@ -26,7 +26,12 @@ services:
     environment:
       - OLLAMA_HOST=http://ollama:11434
       - ENVIRONMENT=production
-      - SECRET_KEY=${SECRET_KEY:-change-me-in-production}
+      # The API reads JWT_SECRET_KEY (not SECRET_KEY). Set it in .env: python scripts/generate_secret_key.py
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:?Set JWT_SECRET_KEY in .env}
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - LLM_PROVIDER=${LLM_PROVIDER:-auto}
+      - LLM_MODEL=${LLM_MODEL:-phi3:mini}
+      - ENABLE_DEMO_LOGIN=${ENABLE_DEMO_LOGIN:-1}
       - EMBEDDING_MODEL=${EMBEDDING_MODEL:-all-mpnet-base-v2}
     volumes:
       - ./data:/app/data
@@ -38,7 +43,9 @@ services:
 #      ollama:
 #        condition: service_healthy
     restart: unless-stopped
-    command: uvicorn src.api:app --host 0.0.0.0 --port 8000 --workers 4
+    # One worker: each worker would load its own copy of torch and the embedding model,
+    # and the JSON stores and query cache are not shared between processes.
+    command: uvicorn src.api:app --host 0.0.0.0 --port 8000
 
   frontend:
     image: python:3.11-slim
@@ -46,14 +53,21 @@ services:
     working_dir: /app
     ports:
       - "8501:8501"
+    environment:
+      # Service name on the compose network (the default 127.0.0.1 would be this container).
+      - API_URL=http://api:8000
     volumes:
       - .:/app
     depends_on:
-      - api
+      api:
+        condition: service_healthy
     restart: unless-stopped
     command: bash -c "pip install -r requirements.txt && streamlit run src/app.py --server.port=8501 --server.address=0.0.0.0"
 
+  # Optional reverse proxy: docker compose --profile proxy up
+  # Needs ./nginx.conf and ./ssl, which are not in the repo.
   nginx:
+    profiles: ["proxy"]
     image: nginx:alpine
     container_name: incident-assistant-nginx
     ports:

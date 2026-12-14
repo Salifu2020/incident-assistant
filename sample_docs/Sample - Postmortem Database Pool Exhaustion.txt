@@ -1,0 +1,47 @@
+Sample Postmortem: Payments API Outage Caused by Database Connection Pool Exhaustion (fictional)
+
+This postmortem is a sample document that ships with Incident Assistant. The company, services and numbers are fictional.
+
+Summary
+
+On a Tuesday afternoon the payments API returned errors for 47 minutes. About 31 percent of checkout requests failed between 14:12 and 14:59 UTC. The cause was a release that introduced a code path which opened a database connection and never returned it to the pool. The incident was classified SEV1. No data was lost, and no customer was charged twice.
+
+Impact
+
+Roughly 18,400 checkout attempts failed. Customers saw "Something went wrong, please try again". Support received 212 tickets. Estimated lost revenue was 41,000 dollars, most of which was recovered when customers retried.
+
+Timeline (UTC)
+
+14:02 Release 2025.14 was deployed to all payments-api pods.
+14:12 Error rate rose above 5 percent and the alert fired.
+14:15 The on-call engineer acknowledged the page and declared a SEV1.
+14:21 The team suspected the database and saw 100 of 100 connections in use.
+14:30 The team restarted pods one at a time. Errors dropped for a few minutes and then returned.
+14:41 A responder noticed the leak began exactly at the 14:02 deploy.
+14:48 The team started a rollback to release 2025.13.
+14:59 The rollback finished and the error rate returned to normal.
+15:30 The incident was closed after 30 minutes of normal metrics.
+
+Root cause
+
+The new refund-preview endpoint fetched a connection with a manual call and returned early when the refund amount was zero. That early return skipped the code that releases the connection. Each zero-value refund preview leaked one connection. With a pool of 20 connections per pod and steady traffic, the pools were exhausted within about 10 minutes of the deploy.
+
+What went well
+
+The alert fired within 10 minutes. The incident commander role was clear. Restarting pods bought time while the team looked for the cause.
+
+What went badly
+
+The team restarted pods for 18 minutes before checking recent deploys. The runbook says to check deploys first, but nobody followed it under pressure. The connection pool had no alert on saturation. The code review did not catch the early return because the connection handling was outside the changed lines.
+
+Action items
+
+1. Use a context manager for every database connection so release is automatic. Owner: payments team. Due in two weeks.
+2. Add an alert when pool usage stays above 80 percent for 3 minutes. Owner: platform team. Due in one week.
+3. Add a leak test that runs the new endpoints against a pool of size 2. Owner: payments team. Due in three weeks.
+4. Add "check recent deploys" as the first step of the on-call checklist and the dashboard. Owner: incident commander rotation. Due in one week.
+5. Enable automatic rollback when the error rate exceeds 5 percent within 15 minutes of a deploy. Owner: platform team. Due in six weeks.
+
+Lessons
+
+Roll back first when a deploy correlates with the start of an incident. Resource leaks look like database problems, so measure pool saturation directly. Early returns are a common source of leaks, so prefer constructs that clean up automatically.

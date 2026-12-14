@@ -10,6 +10,22 @@ from typing import List, Dict, Optional, Generator
 logger = logging.getLogger(__name__)
 
 
+def _llm_timeout_seconds() -> float:
+    """Seconds to wait on an LLM provider before giving up (LLM_TIMEOUT_SECONDS, default 60)."""
+    try:
+        return max(5.0, float(os.environ.get("LLM_TIMEOUT_SECONDS", "60")))
+    except ValueError:
+        return 60.0
+
+
+def _llm_max_retries() -> int:
+    """Automatic retries for provider SDK calls (LLM_MAX_RETRIES, default 1)."""
+    try:
+        return max(0, int(os.environ.get("LLM_MAX_RETRIES", "1")))
+    except ValueError:
+        return 1
+
+
 class LLMProvider(ABC):
     """Abstract base class for LLM providers."""
     
@@ -77,7 +93,11 @@ class GroqProvider(LLMProvider):
         if self._client is None and self.api_key:
             try:
                 from groq import Groq
-                self._client = Groq(api_key=self.api_key)
+                self._client = Groq(
+                    api_key=self.api_key,
+                    timeout=_llm_timeout_seconds(),
+                    max_retries=_llm_max_retries(),
+                )
                 logger.info(f"✅ Groq client initialized with model: {self.model}")
             except ImportError:
                 logger.error("groq package not installed. Run: pip install groq")
@@ -167,8 +187,8 @@ class OllamaProvider(LLMProvider):
         
         try:
             import ollama
-            # Try a simple API call
-            ollama.list()
+            # Quick reachability probe: a missing Ollama server must not stall startup.
+            ollama.Client(host=self.host, timeout=5.0).list()
             self._available = True
             logger.info(f"✅ Ollama available at {self.host}")
         except Exception as e:
@@ -176,6 +196,11 @@ class OllamaProvider(LLMProvider):
             self._available = False
         
         return self._available
+
+    def _client(self):
+        """Ollama client with a request timeout (the default client never times out)."""
+        import ollama
+        return ollama.Client(host=self.host, timeout=_llm_timeout_seconds())
     
     def chat(self, messages: List[Dict], stream: bool = False,
              temperature: float = 0.3, max_tokens: int = 500) -> str:
@@ -188,7 +213,7 @@ class OllamaProvider(LLMProvider):
                 response_text += chunk
             return response_text.strip()
         
-        response = ollama.chat(
+        response = self._client().chat(
             model=self.model,
             messages=messages,
             stream=False,
@@ -204,7 +229,7 @@ class OllamaProvider(LLMProvider):
         """Stream chat response."""
         import ollama
         
-        stream = ollama.chat(
+        stream = self._client().chat(
             model=self.model,
             messages=messages,
             stream=True,
@@ -244,7 +269,11 @@ class OpenAIProvider(LLMProvider):
         if self._client is None and self.api_key:
             try:
                 from openai import OpenAI
-                self._client = OpenAI(api_key=self.api_key)
+                self._client = OpenAI(
+                    api_key=self.api_key,
+                    timeout=_llm_timeout_seconds(),
+                    max_retries=_llm_max_retries(),
+                )
                 logger.info(f"✅ OpenAI client initialized with model: {self.model}")
             except ImportError:
                 logger.error("openai package not installed. Run: pip install openai")

@@ -53,7 +53,7 @@ sleep 10
 
 # Check service health
 echo "🏥 Checking service health..."
-if curl -f http://localhost:8000/health > /dev/null 2>&1; then
+if curl -f http://localhost:8000/healthz > /dev/null 2>&1; then
     echo "✅ API service is healthy"
 else
     echo "⚠️  API service health check failed"

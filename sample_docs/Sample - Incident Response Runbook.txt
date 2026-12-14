@@ -1,0 +1,37 @@
+Sample Incident Response Runbook (Acme Payments, fictional)
+
+This runbook is a sample document that ships with Incident Assistant so a fresh deployment has something to search. All names, systems and numbers are fictional.
+
+1. Severity levels
+
+SEV1: Customer-facing outage or data loss. Payments cannot be processed, or more than 25 percent of requests fail. Page the on-call engineer immediately and open an incident channel. Target acknowledgement is 5 minutes and target mitigation is 60 minutes.
+
+SEV2: Major degradation. A core feature is slow or partly unavailable, but a workaround exists. Page the on-call engineer. Target acknowledgement is 15 minutes and target mitigation is 4 hours.
+
+SEV3: Minor issue with limited customer impact. Create a ticket and handle it during business hours.
+
+2. First 15 minutes
+
+Acknowledge the page and post "I am the incident commander" in the incident channel. The incident commander coordinates the response and does not debug. Assign a communications lead and a scribe. Check the status dashboard for error rate, latency and saturation. Look at deploys from the last two hours, because most incidents follow a change. If a recent deploy correlates with the start of the problem, roll it back first and investigate afterwards.
+
+3. Common failure modes and fixes
+
+Database connection pool exhausted: Symptoms are timeouts on every endpoint and the log message "remaining connection slots are reserved". Fix: restart the API pods one at a time, then raise the pool size from 20 to 40 in the payments-api config. Find the leaking query using the slow query log.
+
+Queue backlog growing: Symptoms are delayed receipts and a growing "payments-events" depth above 10,000 messages. Fix: scale the worker deployment from 4 to 12 replicas, then check the dead-letter queue for poison messages.
+
+Certificate expiry: Symptoms are TLS handshake errors from partner banks. Fix: renew the certificate using the certificate manager, then restart the gateway. Certificates are renewed automatically 30 days before expiry, so an expiry means the renewal job failed.
+
+Third-party outage: Symptoms are errors from a single upstream provider. Fix: enable the fallback provider with the feature flag "use_backup_processor" and post a customer notice on the status page.
+
+4. Communication
+
+Post an update in the incident channel every 15 minutes during a SEV1 and every 30 minutes during a SEV2, even when there is nothing new. Update the public status page within 10 minutes of declaring a SEV1. Use plain language: say what customers see, what is being done, and when the next update will arrive. Do not speculate about the cause until it is confirmed.
+
+5. Closing an incident
+
+The incident commander declares the incident resolved when error rates have been normal for 30 minutes. Schedule a blameless postmortem within 5 business days. Record the timeline, the root cause, what went well, what went badly, and action items with owners and due dates.
+
+6. Escalation contacts
+
+Primary on-call: the engineer on the "payments-primary" rotation. Secondary on-call: the "payments-secondary" rotation. Engineering manager: reachable through the escalation policy after 15 minutes without acknowledgement. Security incidents: page the security on-call and do not discuss details in public channels.

@@ -9,8 +9,12 @@ from .querying import KnowledgeAssistant
 #          "BAAI/bge-large-en-v1.5" (state-of-the-art, ~1.3GB, slower)
 # Use environment variable to override, default to lighter model for smaller Docker images
 import os
+import threading
 default_model = os.environ.get("EMBEDDING_MODEL", "all-MiniLM-L6-v2")
 _processor_instance = None
+# One lock for both singletons: a background seed thread and the first request
+# must not each build their own copy of the model.
+_init_lock = threading.RLock()
 
 def get_processor():
     """Get or create the DocumentProcessor instance (lazy loading).
@@ -20,7 +24,9 @@ def get_processor():
     """
     global _processor_instance
     if _processor_instance is None:
-        _processor_instance = DocumentProcessor(embedding_model=default_model)
+        with _init_lock:
+            if _processor_instance is None:
+                _processor_instance = DocumentProcessor(embedding_model=default_model)
     return _processor_instance
 
 # For backward compatibility, create a proxy
@@ -53,7 +59,9 @@ def get_assistant():
     not at application startup. This significantly reduces startup memory usage.
     """
     global _assistant_instance
-    if _assistant_instance is None:
+    with _init_lock:
+        if _assistant_instance is not None:
+            return _assistant_instance
         # Optimized assistant with memory-conscious settings for Railway deployment
         # Memory optimizations:
         # - Reduced cache sizes to prevent memory exhaustion

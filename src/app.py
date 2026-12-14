@@ -78,9 +78,23 @@ def get_api_connection_error_message() -> str:
             "**Please check:**\n"
             "1. Is the backend server running?\n"
             "2. Is the API URL correct in Streamlit Cloud secrets?\n"
-            "3. Can you access the backend directly? Try: `curl {api_url}/health`\n\n"
+            f"3. Can you access the backend directly? Try: `curl {api_url}/healthz`\n\n"
             "See `docs/STREAMLIT_CLOUD_DEPLOYMENT.md` for troubleshooting."
         )
+
+
+@st.cache_data(ttl=10, show_spinner=False)
+def _backend_reachable(api_url: str) -> bool:
+    """True when the backend answers HTTP at all (any status, so older backends without /healthz count).
+
+    Cached for a few seconds so Streamlit reruns stay fast. The timeout means a down or
+    sleeping backend shows a clear message instead of an endless spinner.
+    """
+    try:
+        requests.get(f"{api_url}/healthz", timeout=(3, 8))
+        return True
+    except requests.exceptions.RequestException:
+        return False
 
 # Get project root directory (parent of src)
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -2406,14 +2420,25 @@ if not st.session_state.authenticated:
 # Login/Register UI
 if not st.session_state.authenticated:
     # Only warn when localhost API_URL would actually break (hosted Streamlit Cloud)
-    if _is_streamlit_cloud() and (
-        API_URL.startswith("http://127.0.0.1") or API_URL.startswith("http://localhost")
-    ):
+    _localhost_api = API_URL.startswith("http://127.0.0.1") or API_URL.startswith("http://localhost")
+    if _is_streamlit_cloud() and _localhost_api:
         st.warning(
             "API URL is set to localhost, which won't work on Streamlit Cloud. "
             "Set `API_URL` in Streamlit Cloud secrets to your public backend URL. "
             "See docs/STREAMLIT_CLOUD_DEPLOYMENT.md."
         )
+        _backend_ok = False
+    else:
+        _backend_ok = _backend_reachable(API_URL)
+        if not _backend_ok:
+            st.error(get_api_connection_error_message())
+            if not _localhost_api:
+                st.caption(
+                    "Free hosts put idle backends to sleep. Give it up to a minute to wake, then retry."
+                )
+            if st.button("Retry connection", key="retry_backend_btn"):
+                _backend_reachable.clear()
+                st.rerun()
 
     # Check for reset token in query parameters (for email links)
     query_params = st.query_params
@@ -2773,8 +2798,8 @@ if not st.session_state.authenticated:
             # One-click demo for reviewers (no email verification)
             _demo_enabled = False
             try:
-                _demo_resp = requests.get(f"{API_URL}/auth/demo-status", timeout=3)
-                if _demo_resp.status_code == 200:
+                _demo_resp = requests.get(f"{API_URL}/auth/demo-status", timeout=3) if _backend_ok else None
+                if _demo_resp is not None and _demo_resp.status_code == 200:
                     _demo_enabled = bool(_demo_resp.json().get("enabled"))
             except Exception:
                 _demo_enabled = False

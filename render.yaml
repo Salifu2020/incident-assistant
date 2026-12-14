@@ -7,10 +7,16 @@ services:
     plan: free
     buildCommand: bash scripts/render_build.sh
     startCommand: python run_api.py
-    healthCheckPath: /health
+    # /healthz loads nothing. /health builds Chroma and the embedding model, which
+    # exhausts a 512 MB instance and fails the deploy.
+    healthCheckPath: /healthz
     envVars:
       - key: PYTHON_VERSION
         value: "3.11.0"
+      - key: EMBEDDING_MODEL
+        value: "all-MiniLM-L6-v2"
+      - key: JWT_SECRET_KEY
+        generateValue: true
       - key: HOST
         value: "0.0.0.0"
       - key: ENABLE_DEMO_LOGIN

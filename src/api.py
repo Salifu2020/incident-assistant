@@ -8,6 +8,7 @@ from typing import List, Optional
 import os
 import logging
 import shutil
+import threading
 import json
 import asyncio
 import io
@@ -223,9 +224,68 @@ def startup_event():
         except Exception as e:
             logger.warning(f"Could not initialize default admin: {e}")
 
+    if not os.environ.get("JWT_SECRET_KEY"):
+        logger.warning(
+            "JWT_SECRET_KEY is not set: tokens use a random per-process key and every "
+            "restart signs users out. Set JWT_SECRET_KEY on any hosted deployment."
+        )
+
+    # Hosted disks are ephemeral: index the bundled sample documents when the store is empty.
+    # Runs in the background so the server accepts requests (and /healthz answers) at once.
+    threading.Thread(target=_seed_sample_documents_if_empty, name="seed-sample-docs", daemon=True).start()
+
+
+SAMPLE_DOCS_DIR = os.path.join(PROJECT_ROOT, "sample_docs")
+_SAMPLE_SEEDED_MARKER = ".sample_docs_seeded"
+
+
+def _seed_sample_documents_if_empty() -> None:
+    """Index the files in sample_docs/ once, when the knowledge base is empty.
+
+    Disable with SEED_SAMPLE_DOCS=0. The marker file lives inside the Chroma directory,
+    so wiping the store (a fresh deploy) re-arms seeding, while a user who deletes
+    every document is not re-seeded on the next restart.
+    """
+    if os.environ.get("SEED_SAMPLE_DOCS", "1").strip().lower() in ("0", "false", "no", "off"):
+        return
+    try:
+        if not os.path.isdir(SAMPLE_DOCS_DIR):
+            return
+        marker = os.path.join(PROJECT_ROOT, ".chromadb", _SAMPLE_SEEDED_MARKER)
+        if os.path.exists(marker):
+            return
+        proc = get_processor()
+        if proc.collection.count() > 0:
+            return
+        allowed = {".pdf", ".docx", ".txt", ".html", ".csv"}
+        source_dir = os.path.join(PROJECT_ROOT, "source_files")
+        os.makedirs(source_dir, exist_ok=True)
+        seeded = 0
+        for name in sorted(os.listdir(SAMPLE_DOCS_DIR)):
+            ext = os.path.splitext(name)[1].lower()
+            if ext not in allowed:
+                continue
+            destination = os.path.join(source_dir, name)
+            shutil.copyfile(os.path.join(SAMPLE_DOCS_DIR, name), destination)
+            process_and_move_file(destination, ext)
+            seeded += 1
+        os.makedirs(os.path.dirname(marker), exist_ok=True)
+        with open(marker, "w", encoding="utf-8") as marker_file:
+            marker_file.write(f"{seeded} sample documents indexed\n")
+        logger.info(f"🌱 Seeded {seeded} sample document(s) into the empty knowledge base")
+    except Exception as e:
+        logger.warning(f"Sample document seeding skipped: {e}")
+
+
 @app.get("/")
 def root():
     return {"message": "📚 Knowledge Assistant API is running"}
+
+
+@app.get("/healthz")
+def healthz():
+    """Liveness probe for hosts. Loads nothing, so it answers while the model is still cold."""
+    return {"status": "ok"}
 
 # Authentication endpoints
 @app.post("/auth/register", response_model=UserInfo)
@@ -3197,7 +3257,8 @@ async def get_health():
     try:
         proc = get_processor()
         summary = HealthMonitor.get_health_summary(proc)
-        return {"summary": summary}
+        # HealthResponse declares this key as "health"; "summary" failed validation (HTTP 500).
+        return {"health": summary}
     except Exception as e:
         logger.error(f"Error getting health summary: {e}")
         raise HTTPException(status_code=500, detail=f"Error getting health summary: {str(e)}")
