@@ -2,9 +2,9 @@
 # It must stay free of torch / chromadb / sentence-transformers.
 # Backend stack (FastAPI + RAG):  pip install -r requirements-api.txt
 #
-# Pinned to versions verified to resolve on Python 3.11, 3.12 and 3.13.
+# Keep this list tiny. Streamlit already pulls pandas/pyarrow; pinning them here
+# has made Cloud installs hang or fail on some Python versions.
 streamlit==1.66.1
 requests==2.34.2
 urllib3==2.8.0
-pandas==3.1.0
 python-dotenv==1.2.4

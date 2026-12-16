@@ -6,8 +6,10 @@ textColor = "#e2e8f0"
 font = "sans serif"
 
 [server]
-# Auto-apply code changes instead of blocking on the "Source file changed" dialog
-runOnSave = true
+# Keep false for Streamlit Community Cloud. runOnSave=true there can restart the app
+# in a loop whenever the platform syncs files or secrets, which looks like infinite loading.
+# Local auto-reload:  streamlit run src/app.py --server.runOnSave=true
+runOnSave = false
 # Don't watch data/runtime dirs — their writes look like source changes and can loop reloads
 folderWatchBlacklist = [
     "*/.chromadb",

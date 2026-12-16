@@ -14,6 +14,24 @@ from requests.exceptions import ChunkedEncodingError
 
 os.environ["PYTORCH_NO_LIBRARY_FALLBACK"] = "1"
 
+# Project root before any Streamlit call (pure Python only).
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# Logging is best-effort — Cloud filesystems can refuse file creates.
+_log_handlers = [logging.StreamHandler()]
+try:
+    _log_dir = os.path.join(PROJECT_ROOT, "logs")
+    os.makedirs(_log_dir, exist_ok=True)
+    _log_handlers.insert(0, logging.FileHandler(os.path.join(_log_dir, "streamlit.log")))
+except OSError:
+    pass
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s",
+    handlers=_log_handlers,
+)
+logger = logging.getLogger(__name__)
+
 
 def _is_streamlit_cloud() -> bool:
     """True when running on Streamlit Community Cloud (or similarly hosted)."""
@@ -22,6 +40,21 @@ def _is_streamlit_cloud() -> bool:
         os.environ.get("STREAMLIT_SHARING_MODE")
         or cwd.startswith("/mount/src")
     )
+
+
+# FIRST Streamlit command — anything before this (st.secrets, @st.cache_data, st.markdown)
+# can crash Cloud boots or put the manager into a restart loop that looks like infinite loading.
+st.set_page_config(
+    page_title="Incident Assistant",
+    page_icon="📚",
+    layout="wide",
+    initial_sidebar_state="expanded",
+    menu_items={
+        "Get Help": None,
+        "Report a bug": None,
+        "About": "Incident Assistant - Knowledge Base Assistant",
+    },
+)
 
 
 def _apply_streamlit_secrets_to_environ() -> None:
@@ -56,13 +89,12 @@ def get_api_connection_error_message() -> str:
             "❌ Cannot connect to API.\n\n"
             "**The API URL is set to localhost, which won't work on Streamlit Cloud.**\n\n"
             "**To fix this:**\n"
-            "1. Deploy your FastAPI backend to Railway, Render, Fly.io, or another platform\n"
+            "1. Deploy your FastAPI backend to Railway, Render, Fly.io, or Hugging Face Spaces\n"
             "2. In Streamlit Cloud, go to: Settings → Secrets\n"
             "3. Add: `API_URL = \"https://your-backend-url.com\"`\n"
-            "4. Reboot the app\n\n"
-            "See `docs/STREAMLIT_CLOUD_DEPLOYMENT.md` for detailed instructions."
+            "4. Reboot the app"
         )
-    elif api_url.startswith("http://127.0.0.1") or api_url.startswith("http://localhost"):
+    if api_url.startswith("http://127.0.0.1") or api_url.startswith("http://localhost"):
         return (
             f"❌ Cannot connect to local API at `{api_url}`.\n\n"
             "**This is a local run issue (not Streamlit Cloud).**\n"
@@ -72,15 +104,13 @@ def get_api_connection_error_message() -> str:
             "3. Restart Streamlit after changing environment variables.\n\n"
             "Tip: run `python run.py api` and `python run.py app` from fresh terminals."
         )
-    else:
-        return (
-            f"❌ Cannot connect to API at `{api_url}`.\n\n"
-            "**Please check:**\n"
-            "1. Is the backend server running?\n"
-            "2. Is the API URL correct in Streamlit Cloud secrets?\n"
-            f"3. Can you access the backend directly? Try: `curl {api_url}/healthz`\n\n"
-            "See `docs/STREAMLIT_CLOUD_DEPLOYMENT.md` for troubleshooting."
-        )
+    return (
+        f"❌ Cannot connect to API at `{api_url}`.\n\n"
+        "**Please check:**\n"
+        "1. Is the backend server running?\n"
+        "2. Is the API URL correct in Streamlit Cloud secrets?\n"
+        f"3. Can you access the backend directly? Try: `curl {api_url}/healthz`"
+    )
 
 
 @st.cache_data(ttl=10, show_spinner=False)
@@ -96,52 +126,29 @@ def _backend_reachable(api_url: str) -> bool:
     except requests.exceptions.RequestException:
         return False
 
-# Get project root directory (parent of src)
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# Configure logging (file handler is best-effort — Cloud filesystems can be picky)
-log_dir = os.path.join(PROJECT_ROOT, "logs")
-_log_handlers = [logging.StreamHandler()]
-try:
-    os.makedirs(log_dir, exist_ok=True)
-    _log_handlers.insert(0, logging.FileHandler(os.path.join(log_dir, "streamlit.log")))
-except OSError:
-    pass
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s",
-    handlers=_log_handlers,
-)
-logger = logging.getLogger(__name__)
-
-# Helper function to log errors to both Streamlit UI and browser console
 def log_error_to_console(error_message, error_type="Error", exception=None):
-    """
-    Log error to Streamlit UI and browser console.
-    
-    Args:
-        error_message: The error message to display
-        error_type: Type of error (Error, Warning, Info)
-        exception: Optional exception object for detailed logging
-    """
-    # Log to Python logger
+    """Log error to Streamlit UI and browser console."""
     if exception:
         logger.error(f"{error_type}: {error_message}", exc_info=exception)
     else:
         logger.error(f"{error_type}: {error_message}")
-    
-    # Display in Streamlit UI
+
     if error_type == "Warning":
         st.warning(f"⚠️ {error_message}")
     elif error_type == "Info":
         st.info(f"ℹ️ {error_message}")
     else:
         st.error(f"❌ {error_message}")
-    
-    # Send to browser console via JavaScript
-    escaped_message = error_message.replace('\\', '\\\\').replace('`', '\\`').replace('$', '\\$').replace('\n', '\\n').replace('\r', '\\r')
-    exception_str = json.dumps(str(exception)) if exception else 'null'
+
+    escaped_message = (
+        error_message.replace("\\", "\\\\")
+        .replace("`", "\\`")
+        .replace("$", "\\$")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+    )
+    exception_str = json.dumps(str(exception)) if exception else "null"
     console_script = f"""
     <script>
         console.error('[Streamlit {error_type}]', `{escaped_message}`);
@@ -151,19 +158,6 @@ def log_error_to_console(error_message, error_type="Error", exception=None):
     </script>
     """
     st.markdown(console_script, unsafe_allow_html=True)
-
-# Sidebar open/closed state is owned by the app (see nav_toggle_sidebar).
-st.set_page_config(
-    page_title="Incident Assistant",
-    page_icon="📚",
-    layout="wide",
-    initial_sidebar_state="expanded",
-    menu_items={
-        'Get Help': None,
-        'Report a bug': None,
-        'About': "Incident Assistant - Knowledge Base Assistant"
-    }
-)
 
 # Copilot-style UI Design
 st.markdown(
@@ -2424,8 +2418,7 @@ if not st.session_state.authenticated:
     if _is_streamlit_cloud() and _localhost_api:
         st.warning(
             "API URL is set to localhost, which won't work on Streamlit Cloud. "
-            "Set `API_URL` in Streamlit Cloud secrets to your public backend URL. "
-            "See docs/STREAMLIT_CLOUD_DEPLOYMENT.md."
+            "Set `API_URL` in Streamlit Cloud secrets to your public backend URL, then reboot."
         )
         _backend_ok = False
     else:
