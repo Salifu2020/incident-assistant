@@ -38,7 +38,36 @@ source .venv/bin/activate  # On Windows: .venv\Scripts\activate
 pip install -r requirements-api.txt
 ```
 
-Streamlit Community Cloud uses root `requirements.txt` (UI-only). See [docs/STREAMLIT_CLOUD_DEPLOYMENT.md](docs/STREAMLIT_CLOUD_DEPLOYMENT.md).
+Streamlit Community Cloud uses root `requirements.txt` (UI-only). That host runs the UI only; the FastAPI backend must be deployed separately with a public `API_URL`.
+
+---
+
+## **Interview demo (fast path)**
+
+Use **one container** (Hugging Face Spaces Docker or Railway with `railway.docker.json`), not Streamlit Cloud plus a sleeping free API.
+
+| Variable | Value |
+|----------|--------|
+| `GROQ_API_KEY` | your key |
+| `JWT_SECRET_KEY` | `python scripts/generate_secret_key.py` |
+| `LLM_PROVIDER` | `groq` |
+| `ENABLE_DEMO_LOGIN` | `1` (default) |
+| `DEMO_PRELOAD` | `1` (default in the root `Dockerfile`) |
+
+**Warmup checklist (2–3 minutes before the call)**
+
+1. Open the app URL and wait until `GET /healthz` returns `"demo_ready": true` (or just wait ~60s after boot).
+2. Click **Continue as demo reviewer**.
+3. Ask one short question (e.g. “What is this document about?”) so Groq and retrieval are warm.
+4. Keep the tab open. Demo flow: one question → show the answer card and sources → optional upload.
+
+Local interview rehearsal with preload:
+
+```powershell
+$env:PORT="8050"; $env:DEMO_PRELOAD="1"; python run.py api
+# other terminal
+$env:API_URL="http://127.0.0.1:8050"; python run.py app
+```
 
 ---
 
@@ -142,7 +171,7 @@ Deploy **only** `src/app.py` on Community Cloud, with a **separate** public Fast
 API_URL = "https://your-api-host.example.com"
 ```
 
-If the Cloud app spins forever, it was usually installing `torch`/ChromaDB from the old monolithic `requirements.txt`. That file is now UI-only; reboot after pulling this change. Full steps: [docs/STREAMLIT_CLOUD_DEPLOYMENT.md](docs/STREAMLIT_CLOUD_DEPLOYMENT.md).
+Use Python **3.11**. Root `requirements.txt` is UI-only (no torch/Chroma). Prefer the single-container Docker path above for interviews; Cloud plus a free sleeping API feels slow.
 
 ---
 

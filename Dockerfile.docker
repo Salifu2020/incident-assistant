@@ -69,6 +69,8 @@ ENV TRANSFORMERS_CACHE=/app/.cache/transformers
 ENV SENTENCE_TRANSFORMERS_HOME=/app/.cache/sentence-transformers
 # Use lighter model by default to reduce download size
 ENV EMBEDDING_MODEL=all-MiniLM-L6-v2
+ENV DEMO_PRELOAD=1
+ENV ENABLE_DEMO_LOGIN=1
 
 # Expose port
 EXPOSE 8000

@@ -230,13 +230,46 @@ def startup_event():
             "restart signs users out. Set JWT_SECRET_KEY on any hosted deployment."
         )
 
-    # Hosted disks are ephemeral: index the bundled sample documents when the store is empty.
-    # Runs in the background so the server accepts requests (and /healthz answers) at once.
-    threading.Thread(target=_seed_sample_documents_if_empty, name="seed-sample-docs", daemon=True).start()
+    # Seed + optional model preload in the background so /healthz stays instant.
+    threading.Thread(target=_warmup_background, name="demo-warmup", daemon=True).start()
 
 
 SAMPLE_DOCS_DIR = os.path.join(PROJECT_ROOT, "sample_docs")
 _SAMPLE_SEEDED_MARKER = ".sample_docs_seeded"
+_demo_ready = False
+
+
+def _env_flag(name: str, default: str = "0") -> bool:
+    return os.environ.get(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _preload_embedding_model() -> None:
+    """Load Chroma and the embedding model so the first /ask is not the cold-start hit."""
+    global _demo_ready
+    try:
+        proc = get_processor()
+        chunk_count = proc.collection.count()
+        # Existing collections defer model load until encode; force it now.
+        _ = proc.embedding_function(["warmup"])
+        logger.info(f"DEMO_PRELOAD ready ({chunk_count} chunks in knowledge base)")
+    except Exception as e:
+        logger.warning(f"DEMO_PRELOAD skipped: {e}")
+    finally:
+        _demo_ready = True
+
+
+def _warmup_background() -> None:
+    """Seed sample docs if needed, then preload the embedding model when DEMO_PRELOAD=1."""
+    global _demo_ready
+    try:
+        _seed_sample_documents_if_empty()
+        if _env_flag("DEMO_PRELOAD", "0"):
+            _preload_embedding_model()
+        else:
+            _demo_ready = True
+    except Exception as e:
+        logger.warning(f"Demo warmup skipped: {e}")
+        _demo_ready = True
 
 
 def _seed_sample_documents_if_empty() -> None:
@@ -284,8 +317,12 @@ def root():
 
 @app.get("/healthz")
 def healthz():
-    """Liveness probe for hosts. Loads nothing, so it answers while the model is still cold."""
-    return {"status": "ok"}
+    """Liveness probe for hosts. Loads nothing, so it answers while the model is still cold.
+
+    demo_ready becomes true after background seed/preload finishes (or immediately when
+    DEMO_PRELOAD is off). Interview hosts can poll this before the first question.
+    """
+    return {"status": "ok", "demo_ready": _demo_ready}
 
 # Authentication endpoints
 @app.post("/auth/register", response_model=UserInfo)

@@ -1,0 +1,26 @@
+---
+description: After app changes, commit and push to main without waiting to be asked
+alwaysApply: true
+---
+
+# Commit and push after app changes
+
+When you finish a change that affects the app (code, config, requirements, Docker, deploy files, README for deploy/demo), **commit and push to `origin/main` in the same turn**. Do not wait for the user to ask.
+
+## Do this
+
+1. Stage only the relevant files (no secrets: `.env`, `.env.local`, credentials).
+2. Commit with a short message focused on why.
+3. `git push origin main` (request approval if the harness requires it).
+4. Confirm with the commit hash and that local `main` matches `origin/main`.
+
+## Skip only when
+
+- The user explicitly says not to commit or push.
+- There are no file changes.
+- The only edits are local scratch notes the user did not ask to keep (e.g. gitignored personal notes).
+
+## Still ask first for
+
+- Force push, amend of commits you did not create, or rewriting history.
+- Pushing unrelated dirty files you did not change in this turn.
