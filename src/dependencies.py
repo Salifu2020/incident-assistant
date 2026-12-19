@@ -27,6 +27,7 @@ def get_processor():
         with _init_lock:
             if _processor_instance is None:
                 _processor_instance = DocumentProcessor(embedding_model=default_model)
+                _processor_instance.ensure_owner_metadata()
     return _processor_instance
 
 # For backward compatibility, create a proxy

@@ -2859,7 +2859,7 @@ def _messages_to_chat_history(messages) -> list:
 def _sidebar_load_conversation(conversation_id: str) -> bool:
     """Load a conversation into the current chat session."""
     try:
-        conv_detail = requests.get(f"{API_URL}/conversations/{conversation_id}", timeout=5).json()
+        conv_detail = requests.get(f"{API_URL}/conversations/{conversation_id}", headers=get_auth_headers(), timeout=5).json()
         st.session_state.current_conversation_id = conversation_id
         st.session_state.chat_history = _messages_to_chat_history(conv_detail.get("messages", []))
         st.session_state.pop("_last_processed_query", None)
@@ -2883,7 +2883,7 @@ with st.sidebar:
 
     recent_conversations = []
     try:
-        conv_resp = requests.get(f"{API_URL}/conversations", timeout=3)
+        conv_resp = requests.get(f"{API_URL}/conversations", headers=get_auth_headers(), timeout=3)
         if conv_resp.status_code == 200:
             all_convs = conv_resp.json().get("conversations", []) or []
             recent_conversations = sorted(
@@ -3718,7 +3718,7 @@ if st.session_state.get("show_history", False):
     try:
         with st.spinner("Loading history..."):
             try:
-                history_resp = requests.get(f"{API_URL}/history?limit=100", timeout=10)
+                history_resp = requests.get(f"{API_URL}/history?limit=100", headers=get_auth_headers(), timeout=10)
             except requests.exceptions.ConnectionError:
                 st.error("Cannot reach the API.")
                 history_resp = None
@@ -3762,6 +3762,7 @@ if st.session_state.get("show_history", False):
                             try:
                                 delete_resp = requests.delete(
                                     f"{API_URL}/history/{entry.get('timestamp', '')}",
+                                    headers=get_auth_headers(),
                                     timeout=5,
                                 )
                                 if delete_resp.status_code == 200:
@@ -3776,7 +3777,7 @@ if st.session_state.get("show_history", False):
                 with clear_col:
                     if st.button("Clear history", key="clear_all_history", use_container_width=True):
                         try:
-                            clear_resp = requests.delete(f"{API_URL}/history", timeout=5)
+                            clear_resp = requests.delete(f"{API_URL}/history", headers=get_auth_headers(), timeout=5)
                             if clear_resp.status_code == 200:
                                 st.toast("History cleared")
                                 st.rerun()
@@ -3806,7 +3807,7 @@ if st.session_state.get("show_saved_queries", False):
     try:
         with st.spinner("Loading saved questions..."):
             try:
-                saved_resp = requests.get(f"{API_URL}/saved-queries", timeout=10)
+                saved_resp = requests.get(f"{API_URL}/saved-queries", headers=get_auth_headers(), timeout=10)
             except requests.exceptions.ConnectionError:
                 st.error("Cannot reach the API.")
                 saved_resp = None
@@ -3851,6 +3852,7 @@ if st.session_state.get("show_saved_queries", False):
                             try:
                                 requests.post(
                                     f"{API_URL}/saved-queries/{urllib.parse.quote(query.get('query', ''))}/use",
+                                    headers=get_auth_headers(),
                                     timeout=5,
                                 )
                             except Exception:
@@ -3867,6 +3869,7 @@ if st.session_state.get("show_saved_queries", False):
                             try:
                                 delete_resp = requests.delete(
                                     f"{API_URL}/saved-queries/{urllib.parse.quote(query.get('query', ''))}",
+                                    headers=get_auth_headers(),
                                     timeout=5,
                                 )
                                 if delete_resp.status_code == 200:
@@ -3896,6 +3899,7 @@ if st.session_state.get("show_saved_queries", False):
                                             "name": new_name,
                                             "description": new_desc,
                                         },
+                                        headers=get_auth_headers(),
                                         timeout=5,
                                     )
                                     if update_resp.status_code == 200:
@@ -3928,7 +3932,7 @@ if st.session_state.get("show_conversations", False):
     try:
         with st.spinner("Loading conversations..."):
             try:
-                convs_resp = requests.get(f"{API_URL}/conversations", timeout=10)
+                convs_resp = requests.get(f"{API_URL}/conversations", headers=get_auth_headers(), timeout=10)
             except requests.exceptions.ConnectionError:
                 st.error("❌ Cannot connect to API. Make sure the API server is running.")
                 convs_resp = None
@@ -3964,6 +3968,7 @@ if st.session_state.get("show_conversations", False):
                                 try:
                                     conv_detail = requests.get(
                                         f"{API_URL}/conversations/{conv.get('id')}",
+                                        headers=get_auth_headers(),
                                         timeout=5
                                     ).json()
                                     st.session_state.chat_history = _messages_to_chat_history(
@@ -3981,6 +3986,7 @@ if st.session_state.get("show_conversations", False):
                                 try:
                                     delete_resp = requests.delete(
                                         f"{API_URL}/conversations/{conv.get('id')}",
+                                        headers=get_auth_headers(),
                                         timeout=5
                                     )
                                     if delete_resp.status_code == 200:
@@ -3997,6 +4003,7 @@ if st.session_state.get("show_conversations", False):
                                 try:
                                     clear_resp = requests.post(
                                         f"{API_URL}/conversations/{conv.get('id')}/clear",
+                                        headers=get_auth_headers(),
                                         timeout=5
                                     )
                                     if clear_resp.status_code == 200:
@@ -4044,7 +4051,7 @@ if st.session_state.get("show_health", False):
     try:
         # Get performance stats
         with st.spinner("Loading performance metrics..."):
-            perf_resp = requests.get(f"{API_URL}/health/performance?hours={hours}", timeout=60)
+            perf_resp = requests.get(f"{API_URL}/health/performance?hours={hours}", headers=get_auth_headers(), timeout=60)
         
         if perf_resp.status_code == 200:
             data = perf_resp.json()
@@ -4128,7 +4135,7 @@ if st.session_state.get("show_health", False):
             
             # Cache statistics
             try:
-                cache_resp = requests.get(f"{API_URL}/cache/stats", timeout=5)
+                cache_resp = requests.get(f"{API_URL}/cache/stats", headers=get_auth_headers(), timeout=5)
                 if cache_resp.status_code == 200:
                     cache_data = cache_resp.json()
                     if cache_data.get("enabled"):
@@ -4159,7 +4166,7 @@ if st.session_state.get("show_health", False):
                         with col1:
                             if st.button("Clear Cache", use_container_width=True, help="Remove all cached queries"):
                                 try:
-                                    clear_resp = requests.delete(f"{API_URL}/cache", timeout=5)
+                                    clear_resp = requests.delete(f"{API_URL}/cache", headers=get_auth_headers(), timeout=5)
                                     if clear_resp.status_code == 200:
                                         st.success("✅ Cache cleared successfully!")
                                         st.rerun()
@@ -5897,7 +5904,7 @@ if query:
             # Auto-create conversation if none exists
             if not st.session_state.current_conversation_id:
                 try:
-                    resp = requests.post(f"{API_URL}/conversations", json={}, timeout=5)
+                    resp = requests.post(f"{API_URL}/conversations", json={}, headers=get_auth_headers(), timeout=5)
                     if resp.status_code == 200:
                         conv = resp.json()
                         st.session_state.current_conversation_id = conv.get("id")
@@ -5956,7 +5963,7 @@ if query:
                     # Stream the response (use appropriate endpoint)
                     # Use a longer read timeout for streaming; connect timeout stays short
                     try:
-                        with requests.post(endpoint, json=payload, stream=True, timeout=(5, 300)) as response:
+                        with requests.post(endpoint, json=payload, headers=get_auth_headers(), stream=True, timeout=(5, 300)) as response:
                             if response.status_code == 200:
                                 for line in response.iter_lines(decode_unicode=True):
                                     if line:
@@ -6040,7 +6047,7 @@ if query:
                                 # retry using non-streaming to force a full regenerated answer.
                                 if (not received_any_chunk) or (not received_done) or (_normalize_for_compare(answer_text) == normalized_query):
                                     try:
-                                        fallback = requests.post(f"{API_URL}/ask", json=payload, timeout=180)
+                                        fallback = requests.post(f"{API_URL}/ask", json=payload, headers=get_auth_headers(), timeout=180)
                                         if fallback.status_code == 200:
                                             rd = fallback.json()
                                             answer_text = rd.get("response", "No answer received")
@@ -6054,7 +6061,7 @@ if query:
                             else:
                                 # Fall back to non-streaming on server error
                                 try:
-                                    fallback = requests.post(f"{API_URL}/ask", json=payload, timeout=180)
+                                    fallback = requests.post(f"{API_URL}/ask", json=payload, headers=get_auth_headers(), timeout=180)
                                     if fallback.status_code == 200:
                                         rd = fallback.json()
                                         answer_text = rd.get("response", "No answer received")
@@ -6072,7 +6079,7 @@ if query:
                         answer_placeholder.empty()
                         log_error_to_console(f"Streaming connection dropped: {str(e)}", "Warning", e)
                         try:
-                            fallback = requests.post(f"{API_URL}/ask", json=payload, timeout=180)
+                            fallback = requests.post(f"{API_URL}/ask", json=payload, headers=get_auth_headers(), timeout=180)
                             if fallback.status_code == 200:
                                 rd = fallback.json()
                                 answer_text = rd.get("response", "No answer received")
@@ -6172,7 +6179,7 @@ if query:
                                 endpoint = f"{API_URL}/ask"
                             
                             # Non-streaming calls can legitimately take longer (first model load, large context, etc.)
-                            response = requests.post(endpoint, json=payload, timeout=180)
+                            response = requests.post(endpoint, json=payload, headers=get_auth_headers(), timeout=180)
                             elapsed_time = time.time() - start_time
                             
                             if response.status_code == 200:

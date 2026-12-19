@@ -58,56 +58,80 @@ class SearchHistory:
     MAX_HISTORY_ITEMS = 100  # Keep last 100 queries
     
     @staticmethod
-    def add_query(query: str, response_length: int = 0, sources_count: int = 0):
+    def add_query(query: str, response_length: int = 0, sources_count: int = 0, user_id: Optional[str] = None):
         """Add a query to search history."""
-        history = SearchHistory.get_history()
+        history = load_json_file(HISTORY_FILE, [])
         
         # Add new entry
         entry = {
             "query": query,
             "timestamp": datetime.now().isoformat(),
             "response_length": response_length,
-            "sources_count": sources_count
+            "sources_count": sources_count,
+            "user_id": user_id,
         }
         history.insert(0, entry)  # Add to beginning
         
-        # Keep only last MAX_HISTORY_ITEMS
-        history = history[:SearchHistory.MAX_HISTORY_ITEMS]
+        # Cap each user's history so one account cannot push another account out.
+        if user_id is None:
+            history = history[:SearchHistory.MAX_HISTORY_ITEMS]
+        else:
+            kept = []
+            own = 0
+            for item in history:
+                if item.get("user_id") == user_id:
+                    if own >= SearchHistory.MAX_HISTORY_ITEMS:
+                        continue
+                    own += 1
+                kept.append(item)
+            history = kept
         
         save_json_file(HISTORY_FILE, history)
     
     @staticmethod
-    def get_history(limit: Optional[int] = None) -> List[Dict]:
-        """Get search history, optionally limited."""
+    def get_history(limit: Optional[int] = None, user_id: Optional[str] = None) -> List[Dict]:
+        """Get search history, optionally limited and scoped to one user."""
         history = load_json_file(HISTORY_FILE, [])
+        if user_id is not None:
+            history = [h for h in history if h.get("user_id") == user_id]
         if limit:
             return history[:limit]
         return history
     
     @staticmethod
-    def clear_history():
-        """Clear all search history."""
-        save_json_file(HISTORY_FILE, [])
+    def clear_history(user_id: Optional[str] = None):
+        """Clear search history. When user_id is set, only that user's rows are removed."""
+        if user_id is None:
+            save_json_file(HISTORY_FILE, [])
+            return
+        history = [h for h in load_json_file(HISTORY_FILE, []) if h.get("user_id") != user_id]
+        save_json_file(HISTORY_FILE, history)
     
     @staticmethod
-    def delete_history_item(timestamp: str):
+    def delete_history_item(timestamp: str, user_id: Optional[str] = None):
         """Delete a specific history item by timestamp."""
-        history = SearchHistory.get_history()
-        history = [h for h in history if h.get("timestamp") != timestamp]
-        save_json_file(HISTORY_FILE, history)
+        history = load_json_file(HISTORY_FILE, [])
+        kept = []
+        for item in history:
+            same_time = item.get("timestamp") == timestamp
+            same_user = user_id is None or item.get("user_id") == user_id
+            if same_time and same_user:
+                continue
+            kept.append(item)
+        save_json_file(HISTORY_FILE, kept)
 
 
 class SavedQueries:
     """Manage saved queries."""
     
     @staticmethod
-    def save_query(query: str, name: Optional[str] = None, description: Optional[str] = None):
+    def save_query(query: str, name: Optional[str] = None, description: Optional[str] = None, user_id: Optional[str] = None):
         """Save a query."""
-        saved = SavedQueries.get_all()
+        saved = load_json_file(SAVED_QUERIES_FILE, [])
         
-        # Check if query already exists
+        # Check if query already exists for this user
         for item in saved:
-            if item.get("query") == query:
+            if item.get("query") == query and (user_id is None or item.get("user_id") == user_id):
                 # Update existing
                 if name:
                     item["name"] = name
@@ -124,16 +148,20 @@ class SavedQueries:
             "description": description or "",
             "created_at": datetime.now().isoformat(),
             "updated_at": datetime.now().isoformat(),
-            "usage_count": 0
+            "usage_count": 0,
+            "user_id": user_id,
         }
         saved.append(entry)
         save_json_file(SAVED_QUERIES_FILE, saved)
         return entry
     
     @staticmethod
-    def get_all() -> List[Dict]:
-        """Get all saved queries."""
-        return load_json_file(SAVED_QUERIES_FILE, [])
+    def get_all(user_id: Optional[str] = None) -> List[Dict]:
+        """Get saved queries, optionally scoped to one user."""
+        saved = load_json_file(SAVED_QUERIES_FILE, [])
+        if user_id is None:
+            return saved
+        return [item for item in saved if item.get("user_id") == user_id]
     
     @staticmethod
     def get_by_query(query: str) -> Optional[Dict]:
@@ -145,29 +173,32 @@ class SavedQueries:
         return None
     
     @staticmethod
-    def increment_usage(query: str):
+    def increment_usage(query: str, user_id: Optional[str] = None):
         """Increment usage count for a saved query."""
-        saved = SavedQueries.get_all()
+        saved = load_json_file(SAVED_QUERIES_FILE, [])
         for item in saved:
-            if item.get("query") == query:
+            if item.get("query") == query and (user_id is None or item.get("user_id") == user_id):
                 item["usage_count"] = item.get("usage_count", 0) + 1
                 item["updated_at"] = datetime.now().isoformat()
                 save_json_file(SAVED_QUERIES_FILE, saved)
                 break
     
     @staticmethod
-    def delete_saved_query(query: str):
+    def delete_saved_query(query: str, user_id: Optional[str] = None):
         """Delete a saved query."""
-        saved = SavedQueries.get_all()
-        saved = [s for s in saved if s.get("query") != query]
+        saved = load_json_file(SAVED_QUERIES_FILE, [])
+        saved = [
+            s for s in saved
+            if not (s.get("query") == query and (user_id is None or s.get("user_id") == user_id))
+        ]
         save_json_file(SAVED_QUERIES_FILE, saved)
     
     @staticmethod
-    def update_saved_query(query: str, name: Optional[str] = None, description: Optional[str] = None):
+    def update_saved_query(query: str, name: Optional[str] = None, description: Optional[str] = None, user_id: Optional[str] = None):
         """Update a saved query."""
-        saved = SavedQueries.get_all()
+        saved = load_json_file(SAVED_QUERIES_FILE, [])
         for item in saved:
-            if item.get("query") == query:
+            if item.get("query") == query and (user_id is None or item.get("user_id") == user_id):
                 if name is not None:
                     item["name"] = name
                 if description is not None:
@@ -184,13 +215,14 @@ class ConversationManager:
     """Manage conversation threads and context."""
     
     @staticmethod
-    def create_conversation(title: Optional[str] = None) -> Dict:
+    def create_conversation(title: Optional[str] = None, user_id: Optional[str] = None) -> Dict:
         """Create a new conversation."""
         conversations = load_json_file(CONVERSATIONS_FILE, [])
         
         conversation_id = datetime.now().isoformat().replace(":", "-").replace(".", "-")
         conversation = {
             "id": conversation_id,
+            "user_id": user_id,
             "title": title or f"Conversation {len(conversations) + 1}",
             "created_at": datetime.now().isoformat(),
             "updated_at": datetime.now().isoformat(),
@@ -213,9 +245,11 @@ class ConversationManager:
         return None
     
     @staticmethod
-    def get_all_conversations() -> List[Dict]:
-        """Get all conversations, sorted by most recent."""
+    def get_all_conversations(user_id: Optional[str] = None) -> List[Dict]:
+        """Get conversations, sorted by most recent. When user_id is set, only that user's threads."""
         conversations = load_json_file(CONVERSATIONS_FILE, [])
+        if user_id is not None:
+            conversations = [c for c in conversations if c.get("user_id") == user_id]
         return sorted(conversations, key=lambda x: x.get("updated_at", ""), reverse=True)
     
     @staticmethod
@@ -356,7 +390,8 @@ class AnswerFeedback:
         rating: int,  # 1-5 stars or -1 (thumbs down), 1 (thumbs up)
         feedback_type: str = "rating",  # "rating", "thumbs", "detailed"
         comment: Optional[str] = None,
-        sources_count: int = 0
+        sources_count: int = 0,
+        user_id: Optional[str] = None,
     ):
         """Add feedback for an answer."""
         feedback = load_json_file(FEEDBACK_FILE, [])
@@ -368,7 +403,8 @@ class AnswerFeedback:
             "feedback_type": feedback_type,
             "comment": comment or "",
             "sources_count": sources_count,
-            "timestamp": datetime.now().isoformat()
+            "timestamp": datetime.now().isoformat(),
+            "user_id": user_id,
         }
         
         feedback.append(entry)
@@ -376,17 +412,19 @@ class AnswerFeedback:
         return entry
     
     @staticmethod
-    def get_feedback(limit: Optional[int] = None) -> List[Dict]:
-        """Get all feedback entries."""
+    def get_feedback(limit: Optional[int] = None, user_id: Optional[str] = None) -> List[Dict]:
+        """Get feedback entries, optionally scoped to one user."""
         feedback = load_json_file(FEEDBACK_FILE, [])
+        if user_id is not None:
+            feedback = [f for f in feedback if f.get("user_id") == user_id]
         if limit:
             return feedback[:limit]
         return feedback
     
     @staticmethod
-    def get_feedback_stats() -> Dict:
+    def get_feedback_stats(user_id: Optional[str] = None, rows: Optional[List[Dict]] = None) -> Dict:
         """Get feedback statistics."""
-        feedback = AnswerFeedback.get_feedback()
+        feedback = rows if rows is not None else AnswerFeedback.get_feedback(user_id=user_id)
         
         if not feedback:
             return {

@@ -185,6 +185,52 @@ async def get_current_admin_user(current_user: UserInfo = Depends(get_current_us
     return current_user
 
 
+SHARED_OWNER = "shared"
+_upload_owners = {}
+
+
+def _visible_owner_ids(user: UserInfo):
+    """Owners a caller may search. Admins see every document."""
+    if user.role == "admin":
+        return None
+    return [user.id, SHARED_OWNER]
+
+
+def _owns_record(record: dict, user: UserInfo) -> bool:
+    """Users see their own rows. Admins also see legacy rows that have no owner."""
+    owner = record.get("user_id")
+    if owner == user.id:
+        return True
+    return user.role == "admin" and not owner
+
+
+def _pending_visible(filename: str, user: UserInfo) -> bool:
+    """Pending uploads stay with the uploader. Unknown pending files are admin-only."""
+    if user.role == "admin":
+        return True
+    return _upload_owners.get(filename) == user.id
+
+
+def _can_see_filename(filename: str, user: UserInfo) -> bool:
+    """A filename is visible when the caller uploaded it or can search its chunks."""
+    if _pending_visible(filename, user):
+        return True
+    try:
+        return get_processor().get_document_info(filename, owner_ids=_visible_owner_ids(user)) is not None
+    except Exception:
+        return False
+
+
+def _conversation_for_user(conversation_id: str, user: UserInfo):
+    """Return a conversation the caller may open."""
+    conversation = ConversationManager.get_conversation(conversation_id)
+    if not conversation:
+        return None
+    if _owns_record(conversation, user):
+        return conversation
+    return None
+
+
 def _safe_document_filename(filename: str) -> str:
     """Validate filename to prevent path traversal. Returns sanitized name or raises HTTPException."""
     safe = os.path.basename(filename).strip()
@@ -329,9 +375,8 @@ def healthz():
 async def register(user_data: UserRegister, request: FastAPIRequest = None):
     """Register a new user with first name, email, and password."""
     try:
-        # Validate role
-        if user_data.role not in ["user", "admin"]:
-            raise HTTPException(status_code=400, detail="Invalid role. Must be 'user' or 'admin'")
+        # Public registration always creates a normal user. Admins are created
+        # through DEFAULT_ADMIN_* or by an existing admin.
         if not (user_data.first_name or "").strip():
             raise HTTPException(status_code=400, detail="First name is required")
         
@@ -339,7 +384,7 @@ async def register(user_data: UserRegister, request: FastAPIRequest = None):
         user = user_manager.create_user(
             email=user_data.email,
             password=user_data.password,
-            role=user_data.role,
+            role="user",
             first_name=user_data.first_name.strip(),
         )
         logger.info(f"New user registered: {user_data.email}")
@@ -358,7 +403,7 @@ async def register(user_data: UserRegister, request: FastAPIRequest = None):
             username=user.get("username"),
             ip_address=ip_address,
             status="success",
-            details={"role": user_data.role, "email": user_data.email}
+            details={"role": "user", "email": user_data.email}
         )
         
         return UserInfo(**user)
@@ -522,14 +567,12 @@ async def demo_login(request: FastAPIRequest = None):
             if not user:
                 raise HTTPException(status_code=500, detail=f"Could not create demo user: {e}")
 
-    # Authenticate to update last_login / clear lockouts when possible
+    # Demo login must succeed the same way a normal login does.
     auth_result = user_manager.authenticate_user(DEMO_EMAIL, DEMO_PASSWORD)
-    if isinstance(auth_result, dict) and "error" not in auth_result:
-        user = auth_result
-    elif not user:
-        raise HTTPException(status_code=500, detail="Demo user unavailable")
+    if not isinstance(auth_result, dict) or "error" in auth_result:
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+    user = auth_result
 
-    # If password was rotated externally, still allow token issuance for existing demo user
     access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     access_token = create_access_token(
         data={"sub": user["id"], "username": user["username"], "role": user["role"]},
@@ -635,17 +678,12 @@ async def request_password_reset(request: PasswordResetRequest, http_request: Fa
                 else:
                     logger.warning(f"Failed to send password reset email to {request.email}")
             
-            # In development mode (email not configured), return token
+            # Never return the reset token in the API response.
             if not EmailService or not EmailService.is_configured():
                 logger.info(f"Password reset token generated for {request.email} (email not configured)")
-                return {
-                    "message": "If the email exists, a password reset link has been sent.",
-                    "token": token  # Only returned when email service is not configured
-                }
-            else:
-                return {
-                    "message": "If the email exists, a password reset link has been sent."
-                }
+            return {
+                "message": "If the email exists, a password reset link has been sent."
+            }
         else:
             # Still return success to prevent email enumeration
             return {
@@ -1433,7 +1471,7 @@ def get_status(current_user: UserInfo = Depends(get_current_user)):
             if os.path.isdir(source_files_dir):
                 pending_files = [
                     f for f in os.listdir(source_files_dir)
-                    if os.path.isfile(os.path.join(source_files_dir, f))
+                    if os.path.isfile(os.path.join(source_files_dir, f)) and _pending_visible(f, current_user)
                 ]
         except Exception as e:
             logger.warning(f"Could not inspect pending source_files: {e}")
@@ -1441,21 +1479,22 @@ def get_status(current_user: UserInfo = Depends(get_current_user)):
         
         # Get list of unique documents
         try:
-            # Sample some chunks to get document names
-            sample = proc.collection.get(limit=min(100, collection_count))
-            sources = set()
-            if sample and 'metadatas' in sample:
-                for meta in sample['metadatas']:
-                    if meta and 'source' in meta:
-                        sources.add(meta['source'])
-            documents = list(sources)
+            documents = [
+                doc.get("filename")
+                for doc in (proc.list_documents(owner_ids=_visible_owner_ids(current_user)) or [])
+                if doc.get("filename")
+            ]
         except Exception as e:
             logger.warning(f"Could not get document list: {e}")
             documents = []
         
         return {
             "status": "running",
-            "knowledge_base_chunks": collection_count,
+            "knowledge_base_chunks": (
+                collection_count
+                if current_user.role == "admin"
+                else sum(int(doc.get("chunk_count") or 0) for doc in (proc.list_documents(owner_ids=_visible_owner_ids(current_user)) or []))
+            ),
             "documents": documents,
             "document_count": len(documents),
             "pending_files_count": len(pending_files),
@@ -1476,9 +1515,17 @@ def index_status(filenames: Optional[str] = None, current_user: UserInfo = Depen
     wanted = [name.strip() for name in (filenames or "").split(",") if name.strip()]
     state = get_index_status_map()
     if wanted:
-        items = {name: state.get(name, {"status": "indexing", "detail": "Waiting"}) for name in wanted}
+        items = {
+            name: state.get(name, {"status": "indexing", "detail": "Waiting"})
+            for name in wanted
+            if _can_see_filename(name, current_user)
+        }
     else:
-        items = state
+        items = {
+            name: info
+            for name, info in state.items()
+            if _can_see_filename(name, current_user)
+        }
     return {"documents": items}
 
 
@@ -1487,8 +1534,13 @@ def list_documents(current_user: UserInfo = Depends(get_current_user)):
     """List all documents in the knowledge base with details."""
     try:
         proc = get_processor()
-        documents = proc.list_documents() or []
-        total_chunks = proc.collection.count()
+        owner_ids = _visible_owner_ids(current_user)
+        documents = proc.list_documents(owner_ids=owner_ids) or []
+        total_chunks = (
+            proc.collection.count()
+            if current_user.role == "admin"
+            else sum(int(doc.get("chunk_count") or 0) for doc in documents)
+        )
         indexed = {d.get("filename") for d in documents if d.get("filename")}
 
         # Include uploaded-but-not-indexed files from source_files/
@@ -1500,6 +1552,8 @@ def list_documents(current_user: UserInfo = Depends(get_current_user)):
             for name in os.listdir(source_root):
                 path = os.path.join(source_root, name)
                 if not os.path.isfile(path) or name in indexed:
+                    continue
+                if not _pending_visible(name, current_user):
                     continue
                 try:
                     size = os.path.getsize(path)
@@ -1542,7 +1596,7 @@ def get_document_info(
     try:
         filename = _safe_document_filename(filename)
         proc = get_processor()
-        doc_info = proc.get_document_info(filename)
+        doc_info = proc.get_document_info(filename, owner_ids=_visible_owner_ids(current_user))
         if not doc_info:
             raise HTTPException(status_code=404, detail=f"Document '{filename}' not found")
         apply_recorded_index_status([doc_info])
@@ -1564,7 +1618,9 @@ def delete_document(
         filename = _safe_document_filename(filename)
         from .dependencies import get_processor
         document_processor = get_processor()
-        deleted_count, error = document_processor.delete_document(filename)
+        # Users may delete their own uploads. Shared sample docs and a full wipe stay admin-only.
+        delete_owners = None if current_user.role == "admin" else [current_user.id]
+        deleted_count, error = document_processor.delete_document(filename, owner_ids=delete_owners)
         
         if error:
             raise HTTPException(status_code=404, detail=error)
@@ -1609,7 +1665,7 @@ def delete_document(
 @app.post("/reindex", response_model=dict)
 def reindex_documents(
     new_embedding_model: str = None,
-    current_user: UserInfo = Depends(get_current_user),
+    current_user: UserInfo = Depends(get_current_admin_user),
     http_request: FastAPIRequest = None
 ):
     """Re-index all documents with a new embedding model.
@@ -1766,10 +1822,12 @@ def update_chunking_config(
 
 # Search History Endpoints
 @app.get("/history", response_model=HistoryResponse)
-def get_history(limit: int = 50):
+def get_history(limit: int = 50, current_user: UserInfo = Depends(get_current_user)):
     """Get search history."""
     try:
-        history = SearchHistory.get_history(limit=limit)
+        history = [entry for entry in SearchHistory.get_history() if _owns_record(entry, current_user)]
+        if limit:
+            history = history[:limit]
         return {
             "history": [HistoryEntry(**entry) for entry in history],
             "total": len(history)
@@ -1779,20 +1837,20 @@ def get_history(limit: int = 50):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.delete("/history")
-def clear_history():
+def clear_history(current_user: UserInfo = Depends(get_current_user)):
     """Clear all search history."""
     try:
-        SearchHistory.clear_history()
+        SearchHistory.clear_history(user_id=current_user.id)
         return {"message": "History cleared successfully"}
     except Exception as e:
         logger.error(f"Error clearing history: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.delete("/history/{timestamp}")
-def delete_history_item(timestamp: str):
+def delete_history_item(timestamp: str, current_user: UserInfo = Depends(get_current_user)):
     """Delete a specific history item."""
     try:
-        SearchHistory.delete_history_item(timestamp)
+        SearchHistory.delete_history_item(timestamp, user_id=current_user.id)
         return {"message": "History item deleted successfully"}
     except Exception as e:
         logger.error(f"Error deleting history item: {e}")
@@ -1800,10 +1858,10 @@ def delete_history_item(timestamp: str):
 
 # Saved Queries Endpoints
 @app.get("/saved-queries", response_model=SavedQueriesResponse)
-def get_saved_queries():
+def get_saved_queries(current_user: UserInfo = Depends(get_current_user)):
     """Get all saved queries."""
     try:
-        saved = SavedQueries.get_all()
+        saved = [item for item in SavedQueries.get_all() if _owns_record(item, current_user)]
         return {
             "saved_queries": [SavedQuery(**item) for item in saved],
             "total": len(saved)
@@ -1813,13 +1871,14 @@ def get_saved_queries():
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/saved-queries", response_model=SavedQuery)
-def save_query(payload: SaveQueryRequest):
+def save_query(payload: SaveQueryRequest, current_user: UserInfo = Depends(get_current_user)):
     """Save a query."""
     try:
         entry = SavedQueries.save_query(
             query=payload.query,
             name=payload.name,
-            description=payload.description
+            description=payload.description,
+            user_id=current_user.id,
         )
         return SavedQuery(**entry)
     except Exception as e:
@@ -1827,13 +1886,14 @@ def save_query(payload: SaveQueryRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.put("/saved-queries", response_model=SavedQuery)
-def update_saved_query(payload: UpdateSavedQueryRequest):
+def update_saved_query(payload: UpdateSavedQueryRequest, current_user: UserInfo = Depends(get_current_user)):
     """Update a saved query."""
     try:
         entry = SavedQueries.update_saved_query(
             query=payload.query,
             name=payload.name,
-            description=payload.description
+            description=payload.description,
+            user_id=current_user.id,
         )
         if not entry:
             raise HTTPException(status_code=404, detail="Saved query not found")
@@ -1845,20 +1905,20 @@ def update_saved_query(payload: UpdateSavedQueryRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.delete("/saved-queries/{query:path}")
-def delete_saved_query(query: str):
+def delete_saved_query(query: str, current_user: UserInfo = Depends(get_current_user)):
     """Delete a saved query."""
     try:
-        SavedQueries.delete_saved_query(query)
+        SavedQueries.delete_saved_query(query, user_id=current_user.id)
         return {"message": "Saved query deleted successfully"}
     except Exception as e:
         logger.error(f"Error deleting saved query: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/saved-queries/{query:path}/use")
-def use_saved_query(query: str):
+def use_saved_query(query: str, current_user: UserInfo = Depends(get_current_user)):
     """Increment usage count for a saved query."""
     try:
-        SavedQueries.increment_usage(query)
+        SavedQueries.increment_usage(query, user_id=current_user.id)
         return {"message": "Usage count updated"}
     except Exception as e:
         logger.error(f"Error updating usage: {e}")
@@ -1866,7 +1926,7 @@ def use_saved_query(query: str):
 
 # Feedback Endpoints
 @app.post("/feedback", response_model=FeedbackResponse)
-def submit_feedback(payload: FeedbackRequest):
+def submit_feedback(payload: FeedbackRequest, current_user: UserInfo = Depends(get_current_user)):
     """Submit feedback for an answer."""
     try:
         # Validate payload
@@ -1880,7 +1940,8 @@ def submit_feedback(payload: FeedbackRequest):
             rating=payload.rating,
             feedback_type=payload.feedback_type,
             comment=payload.comment,
-            sources_count=payload.sources_count
+            sources_count=payload.sources_count,
+            user_id=current_user.id,
         )
         logger.info(f"Feedback submitted: rating={payload.rating}, type={payload.feedback_type}")
         
@@ -1921,10 +1982,11 @@ def submit_feedback(payload: FeedbackRequest):
         raise HTTPException(status_code=500, detail=f"Error submitting feedback: {str(e)}")
 
 @app.get("/feedback/stats", response_model=FeedbackStatsResponse)
-def get_feedback_stats():
+def get_feedback_stats(current_user: UserInfo = Depends(get_current_user)):
     """Get feedback statistics."""
     try:
-        stats = AnswerFeedback.get_feedback_stats()
+        owned = [entry for entry in AnswerFeedback.get_feedback() if _owns_record(entry, current_user)]
+        stats = AnswerFeedback.get_feedback_stats(rows=owned)
         return {
             "stats": FeedbackStats(**stats)
         }
@@ -1933,10 +1995,12 @@ def get_feedback_stats():
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/feedback", response_model=List[FeedbackEntry])
-def get_feedback(limit: int = 50):
+def get_feedback(limit: int = 50, current_user: UserInfo = Depends(get_current_user)):
     """Get recent feedback entries."""
     try:
-        feedback = AnswerFeedback.get_feedback(limit=limit)
+        feedback = [entry for entry in AnswerFeedback.get_feedback() if _owns_record(entry, current_user)]
+        if limit:
+            feedback = feedback[:limit]
         return [FeedbackEntry(**entry) for entry in feedback]
     except Exception as e:
         logger.error(f"Error getting feedback: {e}")
@@ -1960,10 +2024,14 @@ async def general_exception_handler(request: Request, exc: Exception):
 
 # Conversation Endpoints
 @app.get("/conversations", response_model=ConversationListResponse)
-def list_conversations():
+def list_conversations(current_user: UserInfo = Depends(get_current_user)):
     """List all conversations."""
     try:
-        conversations = ConversationManager.get_all_conversations()
+        conversations = [
+            conversation
+            for conversation in ConversationManager.get_all_conversations()
+            if _owns_record(conversation, current_user)
+        ]
         return {
             "conversations": conversations,
             "total": len(conversations)
@@ -1973,21 +2041,21 @@ def list_conversations():
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/conversations", response_model=Conversation)
-def create_conversation(payload: CreateConversationRequest = None):
+def create_conversation(payload: CreateConversationRequest = None, current_user: UserInfo = Depends(get_current_user)):
     """Create a new conversation."""
     try:
         title = payload.title if payload else None
-        conversation = ConversationManager.create_conversation(title)
+        conversation = ConversationManager.create_conversation(title, user_id=current_user.id)
         return conversation
     except Exception as e:
         logger.error(f"Error creating conversation: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/conversations/{conversation_id}", response_model=Conversation)
-def get_conversation(conversation_id: str):
+def get_conversation(conversation_id: str, current_user: UserInfo = Depends(get_current_user)):
     """Get a specific conversation by ID."""
     try:
-        conversation = ConversationManager.get_conversation(conversation_id)
+        conversation = _conversation_for_user(conversation_id, current_user)
         if not conversation:
             raise HTTPException(status_code=404, detail="Conversation not found")
         return conversation
@@ -1998,9 +2066,11 @@ def get_conversation(conversation_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.put("/conversations/{conversation_id}", response_model=Conversation)
-def update_conversation(conversation_id: str, payload: UpdateConversationRequest):
+def update_conversation(conversation_id: str, payload: UpdateConversationRequest, current_user: UserInfo = Depends(get_current_user)):
     """Update a conversation's metadata."""
     try:
+        if not _conversation_for_user(conversation_id, current_user):
+            raise HTTPException(status_code=404, detail="Conversation not found")
         conversation = ConversationManager.update_conversation(
             conversation_id,
             title=payload.title,
@@ -2016,19 +2086,25 @@ def update_conversation(conversation_id: str, payload: UpdateConversationRequest
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.delete("/conversations/{conversation_id}")
-def delete_conversation(conversation_id: str):
+def delete_conversation(conversation_id: str, current_user: UserInfo = Depends(get_current_user)):
     """Delete a conversation."""
     try:
+        if not _conversation_for_user(conversation_id, current_user):
+            raise HTTPException(status_code=404, detail="Conversation not found")
         ConversationManager.delete_conversation(conversation_id)
         return {"message": "Conversation deleted successfully"}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error deleting conversation: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/conversations/{conversation_id}/clear")
-def clear_conversation(conversation_id: str):
+def clear_conversation(conversation_id: str, current_user: UserInfo = Depends(get_current_user)):
     """Clear all messages from a conversation."""
     try:
+        if not _conversation_for_user(conversation_id, current_user):
+            raise HTTPException(status_code=404, detail="Conversation not found")
         conversation = ConversationManager.clear_conversation(conversation_id)
         if not conversation:
             raise HTTPException(status_code=404, detail="Conversation not found")
@@ -2040,9 +2116,11 @@ def clear_conversation(conversation_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/conversations/{conversation_id}/messages")
-def add_conversation_message(conversation_id: str, role: str, content: str, sources: List[dict] = None):
+def add_conversation_message(conversation_id: str, role: str, content: str, sources: List[dict] = None, current_user: UserInfo = Depends(get_current_user)):
     """Add a message to a conversation."""
     try:
+        if not _conversation_for_user(conversation_id, current_user):
+            raise HTTPException(status_code=404, detail="Conversation not found")
         message = ConversationManager.add_message(conversation_id, role, content, sources)
         if not message:
             raise HTTPException(status_code=404, detail="Conversation not found")
@@ -2085,7 +2163,7 @@ def _save_conversation_turn(conversation_id, query, answer, sources, confidence=
 
 
 @app.post("/ask")
-async def ask_question(payload: QuestionRequest):
+async def ask_question(payload: QuestionRequest, current_user: UserInfo = Depends(get_current_user)):
     """Async endpoint for faster response handling with source citations."""
     try:
         logger.info(f"Query: {payload.query[:100]}...")  # Log truncated query
@@ -2096,6 +2174,8 @@ async def ask_question(payload: QuestionRequest):
         # Get conversation context if conversation_id is provided
         conversation_context = []
         if payload.conversation_id:
+            if not _conversation_for_user(payload.conversation_id, current_user):
+                raise HTTPException(status_code=404, detail="Conversation not found")
             conversation_context = ConversationManager.get_conversation_context(
                 payload.conversation_id,
                 max_messages=5
@@ -2105,14 +2185,17 @@ async def ask_question(payload: QuestionRequest):
         import asyncio
         loop = asyncio.get_event_loop()
         assistant = get_assistant()
+        owner_ids = _visible_owner_ids(current_user)
         result = await loop.run_in_executor(
-            None, 
-            assistant.ask_question, 
-            payload.query,
-            payload.document_filters,
-            conversation_context,
-            None,  # advanced_filters - will be None for regular requests
-            payload.language  # Pass user's language preference
+            None,
+            lambda: assistant.ask_question(
+                payload.query,
+                payload.document_filters,
+                conversation_context,
+                None,
+                payload.language,
+                owner_ids,
+            ),
         )
         
         # Unpack result (answer, sources, intent_info, confidence_info, verification_info)
@@ -2182,7 +2265,8 @@ async def ask_question(payload: QuestionRequest):
             SearchHistory.add_query(
                 query=payload.query,
                 response_length=len(answer),
-                sources_count=len(sources)
+                sources_count=len(sources),
+                user_id=current_user.id,
             )
         except Exception as e:
             logger.warning(f"Failed to save to history: {e}")
@@ -2210,6 +2294,8 @@ async def ask_question(payload: QuestionRequest):
             )
         
         return {"response": answer, "sources": sources, "intent": intent_obj, "confidence": confidence_obj, "verification": verification_obj}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error: {type(e).__name__}: {e}")
         # Record error metric
@@ -2224,7 +2310,7 @@ async def ask_question(payload: QuestionRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/ask/stream")
-async def ask_question_stream(payload: QuestionRequest):
+async def ask_question_stream(payload: QuestionRequest, current_user: UserInfo = Depends(get_current_user)):
     """Streaming endpoint for real-time response with source citations."""
     async def generate():
         try:
@@ -2248,6 +2334,9 @@ async def ask_question_stream(payload: QuestionRequest):
             conversation_context = []
             is_followup = False
             if payload.conversation_id:
+                if not _conversation_for_user(payload.conversation_id, current_user):
+                    yield _sse({"type": "error", "content": "Conversation not found"})
+                    return
                 conversation_context = ConversationManager.get_conversation_context(
                     payload.conversation_id,
                     max_messages=5
@@ -2300,12 +2389,17 @@ async def ask_question_stream(payload: QuestionRequest):
             
             # Retrieve context (may be slow on first request while embedding model loads)
             yield _sse({"type": "status", "stage": "retrieving_context", "elapsed": round(_elapsed(), 1)})
+            owner_ids = _visible_owner_ids(current_user)
+            retrieve_query = enhanced_query if is_followup else query_for_retrieval
             retrieve_future = loop.run_in_executor(
                 None,
-                assistant.retrieve_context,
-                enhanced_query if is_followup else query_for_retrieval,
-                8,  # k value (higher recall for summaries)
-                payload.document_filters,
+                lambda: assistant.retrieve_context(
+                    retrieve_query,
+                    8,  # k value (higher recall for summaries)
+                    payload.document_filters,
+                    None,
+                    owner_ids,
+                ),
             )
             while True:
                 try:
@@ -2510,7 +2604,8 @@ async def ask_question_stream(payload: QuestionRequest):
                 SearchHistory.add_query(
                     query=payload.query,
                     response_length=len(response_text),
-                    sources_count=len(sources)
+                    sources_count=len(sources),
+                    user_id=current_user.id,
                 )
             except Exception as e:
                 logger.warning(f"Failed to save to history: {e}")
@@ -2611,8 +2706,9 @@ async def upload_file(
             )
         
         set_index_status(filename, "indexing", "Queued")
+        _upload_owners[filename] = current_user.id
         # Schedule background task
-        background_tasks.add_task(process_and_move_file, source_path, ext)
+        background_tasks.add_task(process_and_move_file, source_path, ext, current_user.id)
         
         # Invalidate cache when new document is uploaded (will be processed in background)
         # Note: We invalidate by filename pattern, but since processing is async,
@@ -2669,7 +2765,7 @@ async def upload_file(
         )
 
 
-def process_and_move_file(source_path: str, ext: str):
+def process_and_move_file(source_path: str, ext: str, owner_id: str = "shared"):
     filename = os.path.basename(source_path)
     
     # Validate source file exists
@@ -2696,7 +2792,7 @@ def process_and_move_file(source_path: str, ext: str):
         logger.info(f"📊 Knowledge base before processing: {initial_count} chunks")
         
         # Run the ingestion processor (this may move the file itself)
-        proc.process_document(source_path)
+        proc.process_document(source_path, owner_id=owner_id or "shared")
         
         # Verify chunks were added
         final_count = proc.collection.count()
@@ -2986,8 +3082,9 @@ async def bulk_upload_files(
                 continue
             
             set_index_status(filename, "indexing", "Queued")
+            _upload_owners[filename] = current_user.id
             # Schedule background task
-            background_tasks.add_task(process_and_move_file, source_path, ext)
+            background_tasks.add_task(process_and_move_file, source_path, ext, current_user.id)
             
             result["status"] = "success"
             result["message"] = f"File queued for processing"
@@ -3058,7 +3155,8 @@ def batch_delete_documents(
         try:
             from .dependencies import get_processor
             doc_proc = get_processor()
-            deleted_count, error = doc_proc.delete_document(filename)
+            delete_owners = None if current_user.role == "admin" else [current_user.id]
+            deleted_count, error = doc_proc.delete_document(filename, owner_ids=delete_owners)
             
             if error:
                 result["message"] = error
@@ -3130,6 +3228,17 @@ def reprocess_document_in_background(filename: str, source_path: str, ext: str):
         # Get initial chunk count
         initial_count = proc.collection.count()
         
+        # Keep the original owner when an admin reprocesses the file.
+        existing = proc.get_document_info(filename)
+        owner_id = "shared"
+        try:
+            found = proc.collection.get(where={"source": filename}, include=["metadatas"], limit=1)
+            metas = (found or {}).get("metadatas") or []
+            if metas and metas[0] and metas[0].get("owner_id"):
+                owner_id = metas[0]["owner_id"]
+        except Exception:
+            owner_id = "shared"
+
         # Delete existing chunks for this document first
         deleted_count, error = proc.delete_document(filename)
         if error and "not found" not in error.lower():
@@ -3137,7 +3246,7 @@ def reprocess_document_in_background(filename: str, source_path: str, ext: str):
         
         # Process the document again
         proc = get_processor()
-        proc.process_document(source_path)
+        proc.process_document(source_path, owner_id=owner_id)
         
         # Verify chunks were added
         final_count = proc.collection.count()
@@ -3174,7 +3283,7 @@ def reprocess_document_in_background(filename: str, source_path: str, ext: str):
 def bulk_reprocess_documents(
     request: BulkReprocessRequest,
     background_tasks: BackgroundTasks = None,
-    current_user: UserInfo = Depends(get_current_user),
+    current_user: UserInfo = Depends(get_current_admin_user),
     http_request: FastAPIRequest = None
 ):
     """Reprocess multiple documents (or all if no filenames provided)."""
@@ -3289,7 +3398,7 @@ def bulk_reprocess_documents(
 
 
 @app.get("/health", response_model=HealthResponse)
-async def get_health():
+async def get_health(current_user: UserInfo = Depends(get_current_user)):
     """Get knowledge base health summary."""
     try:
         proc = get_processor()
@@ -3302,7 +3411,7 @@ async def get_health():
 
 
 @app.get("/health/metrics", response_model=MetricsHistoryResponse)
-async def get_metrics_history(metric_type: Optional[str] = None, hours: int = 24, limit: int = 100):
+async def get_metrics_history(metric_type: Optional[str] = None, hours: int = 24, limit: int = 100, current_user: UserInfo = Depends(get_current_user)):
     """Get historical metrics."""
     try:
         metrics = HealthMonitor.get_metrics_history(metric_type=metric_type, hours=hours, limit=limit)
@@ -3313,7 +3422,7 @@ async def get_metrics_history(metric_type: Optional[str] = None, hours: int = 24
 
 
 @app.get("/health/performance", response_model=PerformanceStatsResponse)
-def get_performance_stats(hours: int = 24):
+def get_performance_stats(hours: int = 24, current_user: UserInfo = Depends(get_current_user)):
     """Get performance statistics for the specified time period."""
     try:
         stats_raw = HealthMonitor.get_performance_stats(hours=hours)
@@ -3404,7 +3513,7 @@ def get_performance_stats(hours: int = 24):
 
 # Cache Management Endpoints
 @app.get("/cache/stats")
-def get_cache_stats():
+def get_cache_stats(current_user: UserInfo = Depends(get_current_user)):
     """Get query cache statistics."""
     try:
         assistant = get_assistant()
@@ -3424,7 +3533,7 @@ def get_cache_stats():
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.delete("/cache")
-def clear_cache():
+def clear_cache(current_user: UserInfo = Depends(get_current_admin_user)):
     """Clear all cached queries."""
     try:
         assistant = get_assistant()
@@ -3444,7 +3553,7 @@ def clear_cache():
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/cache/invalidate")
-def invalidate_cache(pattern: str = None):
+def invalidate_cache(pattern: str = None, current_user: UserInfo = Depends(get_current_admin_user)):
     """Invalidate cache entries matching a pattern (e.g., document name)."""
     try:
         assistant = get_assistant()

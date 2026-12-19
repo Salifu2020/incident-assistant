@@ -18,6 +18,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SUPPORTED_EXTENSIONS = ['.pdf', '.txt', '.docx', '.csv', '.html']
 SOURCE_DIR = os.path.join(PROJECT_ROOT, "source_files")
 INGESTED_DIR = os.path.join(PROJECT_ROOT, "ingested_files")
+SHARED_OWNER = "shared"
 
 
 class DocumentProcessor:
@@ -771,10 +772,35 @@ class DocumentProcessor:
         
         return chunks
 
-    def hash_chunk(self, chunk_text):
-        return hashlib.md5(chunk_text.encode('utf-8')).hexdigest()
+    def hash_chunk(self, chunk_text, owner_id=SHARED_OWNER):
+        raw = f"{owner_id or SHARED_OWNER}\n{chunk_text}"
+        return hashlib.md5(raw.encode('utf-8')).hexdigest()
 
-    def process_document(self, file_path):
+    def ensure_owner_metadata(self):
+        """Mark chunks that predate ownership as shared so existing libraries stay searchable."""
+        try:
+            total = self.collection.count()
+            if total == 0:
+                return
+            results = self.collection.get(include=["metadatas"])
+            ids = results.get("ids") or []
+            metas = results.get("metadatas") or []
+            update_ids = []
+            update_metas = []
+            for chunk_id, meta in zip(ids, metas):
+                meta = dict(meta or {})
+                if meta.get("owner_id"):
+                    continue
+                meta["owner_id"] = SHARED_OWNER
+                update_ids.append(chunk_id)
+                update_metas.append(meta)
+            if update_ids:
+                self.collection.update(ids=update_ids, metadatas=update_metas)
+                print(f"Tagged {len(update_ids)} legacy chunks as shared.")
+        except Exception as e:
+            print(f"Could not backfill owner metadata: {e}")
+
+    def process_document(self, file_path, owner_id=SHARED_OWNER):
         """Process a document with comprehensive error handling."""
         if not os.path.exists(file_path):
             print(f"❌ File not found: {file_path}")
@@ -808,7 +834,8 @@ class DocumentProcessor:
             return
 
         try:
-            ids = [self.hash_chunk(chunk) for chunk in chunks]
+            owner_id = owner_id or SHARED_OWNER
+            ids = [self.hash_chunk(chunk, owner_id) for chunk in chunks]
         except Exception as e:
             print(f"❌ Error generating chunk IDs for {doc_name}: {type(e).__name__}: {e}")
             return
@@ -852,7 +879,8 @@ class DocumentProcessor:
         metadatas = [{
             "source": doc_name,
             "file_type": file_type,
-            "processing_date": processing_date
+            "processing_date": processing_date,
+            "owner_id": owner_id or SHARED_OWNER,
         } for _ in new_chunks]
 
         if not (len(documents) == len(new_ids) == len(metadatas)):
@@ -920,15 +948,25 @@ class DocumentProcessor:
         except Exception as e:
             print(f"❌ Error moving {file_path}: {type(e).__name__}: {e}")
 
-    def get_document_info(self, filename: str):
+    def _source_where(self, filename: str, owner_ids=None):
+        clauses = [{"source": filename}]
+        if owner_ids:
+            clauses.append({"owner_id": {"$in": list(owner_ids)}})
+        if len(clauses) == 1:
+            return clauses[0]
+        return {"$and": clauses}
+
+    def get_document_info(self, filename: str, owner_ids=None):
         """Get information about a specific document."""
         try:
             # Get all chunks for this document
             results = self.collection.get(
-                where={"source": filename},
+                where=self._source_where(filename, owner_ids),
                 include=['metadatas']
             )
             chunk_count = len(results['ids']) if results and 'ids' in results else 0
+            if owner_ids and chunk_count == 0:
+                return None
             
             # Find the file in ingested_files
             file_path = None
@@ -970,8 +1008,8 @@ class DocumentProcessor:
             print(f"❌ Error getting document info for {filename}: {e}")
             return None
     
-    def list_documents(self):
-        """List all documents in the knowledge base."""
+    def list_documents(self, owner_ids=None):
+        """List documents in the knowledge base. owner_ids limits the list to those owners."""
         try:
             # Get total count first
             total_count = self.collection.count()
@@ -996,8 +1034,12 @@ class DocumentProcessor:
             
             # Extract unique document names
             unique_docs = set()
+            allowed = set(owner_ids) if owner_ids else None
             for metadata in all_results['metadatas']:
                 if metadata and 'source' in metadata:
+                    owner = metadata.get("owner_id") or SHARED_OWNER
+                    if allowed is not None and owner not in allowed:
+                        continue
                     unique_docs.add(metadata['source'])
             
             if not unique_docs:
@@ -1012,7 +1054,7 @@ class DocumentProcessor:
                 try:
                     # Note: ids are always returned by ChromaDB, no need to include them
                     doc_results = self.collection.get(
-                        where={"source": doc_name}
+                        where=self._source_where(doc_name, owner_ids)
                     )
                     if doc_results and 'ids' in doc_results:
                         doc_chunks[doc_name] = len(doc_results['ids'])
@@ -1074,13 +1116,13 @@ class DocumentProcessor:
             traceback.print_exc()
             return []
     
-    def delete_document(self, filename: str):
+    def delete_document(self, filename: str, owner_ids=None):
         """Delete a document and all its chunks from the knowledge base."""
         try:
             # Get all chunk IDs for this document
             # Note: ids are always returned by ChromaDB, no need to include them
             results = self.collection.get(
-                where={"source": filename}
+                where=self._source_where(filename, owner_ids)
             )
             
             if not results or 'ids' not in results or len(results['ids']) == 0:
@@ -1091,18 +1133,19 @@ class DocumentProcessor:
             # Delete chunks from ChromaDB
             self.collection.delete(ids=chunk_ids)
             
-            # Try to delete the physical file
-            file_deleted = False
-            for ext in SUPPORTED_EXTENSIONS:
-                ext_dir = os.path.join(INGESTED_DIR, ext[1:])
-                file_path = os.path.join(ext_dir, filename)
-                if os.path.exists(file_path):
-                    try:
-                        os.remove(file_path)
-                        file_deleted = True
-                        break
-                    except Exception as e:
-                        print(f"⚠️ Could not delete file {file_path}: {e}")
+            # Keep the file on disk while another owner's chunks still use this name.
+            remaining = self.collection.get(where={"source": filename})
+            still_indexed = bool(remaining and remaining.get("ids"))
+            if not still_indexed:
+                for ext in SUPPORTED_EXTENSIONS:
+                    ext_dir = os.path.join(INGESTED_DIR, ext[1:])
+                    file_path = os.path.join(ext_dir, filename)
+                    if os.path.exists(file_path):
+                        try:
+                            os.remove(file_path)
+                            break
+                        except Exception as e:
+                            print(f"⚠️ Could not delete file {file_path}: {e}")
             
             return len(chunk_ids), None
         except Exception as e:

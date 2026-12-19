@@ -595,7 +595,7 @@ class KnowledgeAssistant:
             "- If the passages do not answer the question, reply with exactly: I couldn't find that in your documents.\n"
         )
 
-    def retrieve_context(self, query, k=8, document_filters=None, advanced_filters=None):
+    def retrieve_context(self, query, k=8, document_filters=None, advanced_filters=None, owner_ids=None):
         """Retrieve context from the knowledge base with source information.
         
         Args:
@@ -645,7 +645,7 @@ class KnowledgeAssistant:
                 results_per_query = max(2, n_results // len(expanded_queries))
                 
                 # Build where conditions once
-                where_conditions = self._build_where_conditions(document_filters, advanced_filters)
+                where_conditions = self._build_where_conditions(document_filters, advanced_filters, owner_ids)
                 
                 # Batch query: query all variations in one call for better performance
                 try:
@@ -701,7 +701,8 @@ class KnowledgeAssistant:
                             query,
                             k=n_results * 2,
                             document_filters=document_filters,
-                            advanced_filters=advanced_filters
+                            advanced_filters=advanced_filters,
+                            owner_ids=owner_ids,
                         )
                         
                         # Merge semantic (from expanded queries) and keyword results
@@ -751,7 +752,7 @@ class KnowledgeAssistant:
                             "n_results": n_results,
                             "include": ['documents', 'distances', 'metadatas']
                         }
-                        where_conditions = self._build_where_conditions(document_filters, advanced_filters)
+                        where_conditions = self._build_where_conditions(document_filters, advanced_filters, owner_ids)
                         if where_conditions:
                             query_params["where"] = where_conditions
                         
@@ -775,7 +776,7 @@ class KnowledgeAssistant:
                             "include": ['documents', 'distances', 'metadatas']
                         }
                         
-                        where_conditions = self._build_where_conditions(document_filters, advanced_filters)
+                        where_conditions = self._build_where_conditions(document_filters, advanced_filters, owner_ids)
                         if where_conditions:
                             query_params["where"] = where_conditions
                         
@@ -792,7 +793,8 @@ class KnowledgeAssistant:
                             query, 
                             k=n_results * 2,  # Get more for merging
                             document_filters=document_filters,
-                            advanced_filters=advanced_filters
+                            advanced_filters=advanced_filters,
+                            owner_ids=owner_ids,
                         )
                     except Exception as e:
                         print(f"⚠️ Keyword search failed: {e}")
@@ -814,7 +816,7 @@ class KnowledgeAssistant:
                         "include": ['documents', 'distances', 'metadatas']
                     }
                     
-                    where_conditions = self._build_where_conditions(document_filters, advanced_filters)
+                    where_conditions = self._build_where_conditions(document_filters, advanced_filters, owner_ids)
                     if where_conditions:
                         query_params["where"] = where_conditions
                     
@@ -908,9 +910,12 @@ class KnowledgeAssistant:
             print(f"❌ Error retrieving context: {type(e).__name__}: {e}")
             return "", []
 
-    def _build_where_conditions(self, document_filters=None, advanced_filters=None):
+    def _build_where_conditions(self, document_filters=None, advanced_filters=None, owner_ids=None):
         """Build where conditions for ChromaDB query filtering."""
         where_conditions = {}
+        owner_clause = None
+        if owner_ids:
+            owner_clause = {"owner_id": {"$in": list(owner_ids)}}
         
         # Handle legacy document_filters
         if document_filters and len(document_filters) > 0:
@@ -979,6 +984,14 @@ class KnowledgeAssistant:
                         else:
                             where_conditions["source"] = {"$nin": advanced_filters.exclude_documents}
         
+        if owner_clause:
+            if not where_conditions:
+                where_conditions = owner_clause
+            elif "$and" in where_conditions:
+                where_conditions["$and"].append(owner_clause)
+            else:
+                where_conditions = {"$and": [where_conditions, owner_clause]}
+
         if where_conditions:
             print(f"🔍 Applying filters: {where_conditions}")
         
@@ -1010,7 +1023,7 @@ class KnowledgeAssistant:
         
         return keywords if keywords else words[:5]  # Fallback to first 5 words if all are stop words
 
-    def _keyword_search(self, query, k=4, document_filters=None, advanced_filters=None):
+    def _keyword_search(self, query, k=4, document_filters=None, advanced_filters=None, owner_ids=None):
         """Perform keyword-based search on document chunks.
         
         Args:
@@ -1029,7 +1042,7 @@ class KnowledgeAssistant:
                 return [], [], []
             
             # Build where conditions
-            where_conditions = self._build_where_conditions(document_filters, advanced_filters)
+            where_conditions = self._build_where_conditions(document_filters, advanced_filters, owner_ids)
             
             # Get chunks with filters applied
             try:
@@ -1844,7 +1857,7 @@ class KnowledgeAssistant:
             # Fallback: simple combination
             return "\n\n".join([f"• {ans}" for ans in sub_answers if ans])
 
-    def multi_step_reasoning(self, query: str, document_filters=None, advanced_filters=None, conversation_context=None) -> tuple:
+    def multi_step_reasoning(self, query: str, document_filters=None, advanced_filters=None, conversation_context=None, owner_ids=None) -> tuple:
         """Perform multi-step reasoning for complex queries.
         
         Args:
@@ -1875,7 +1888,8 @@ class KnowledgeAssistant:
                 sub_q,
                 k=4,  # Use standard k for sub-questions
                 document_filters=document_filters,
-                advanced_filters=advanced_filters
+                advanced_filters=advanced_filters,
+                owner_ids=owner_ids,
             )
             
             if not retrieval_is_useful(sub_context, sub_sources):
@@ -2478,7 +2492,7 @@ class KnowledgeAssistant:
             print(f"⚠️ Translation failed: {e}")
             return text  # Return original on error
 
-    def ask_question(self, query, document_filters=None, conversation_context=None, advanced_filters=None, user_language: str = None):
+    def ask_question(self, query, document_filters=None, conversation_context=None, advanced_filters=None, user_language: str = None, owner_ids=None):
         """Ask a question and return answer with source citations.
         
         Args:
@@ -2514,6 +2528,8 @@ class KnowledgeAssistant:
                 advanced_filters_dict,
                 user_language
             )
+            scope = "all" if not owner_ids else ",".join(sorted(owner_ids))
+            cache_key = hashlib.sha256((cache_key + "|" + scope).encode("utf-8")).hexdigest()
             
             # Try to get from cache
             cached_result = self.query_cache.get(cache_key)
@@ -2578,7 +2594,7 @@ class KnowledgeAssistant:
         if document_filters:
             try:
                 # Get all available documents
-                all_docs = self.processor.list_documents()
+                all_docs = self.processor.list_documents(owner_ids=owner_ids)
                 available_doc_names = {doc.get("filename") for doc in all_docs}
                 
                 # Filter out invalid document names
@@ -2608,6 +2624,7 @@ class KnowledgeAssistant:
                 k=6,
                 document_filters=document_filters,
                 advanced_filters=advanced_filters,
+                owner_ids=owner_ids,
             )
             if not retrieval_is_useful(probe_context, probe_sources):
                 reply, confidence_info, verification_info = not_in_documents_payload(
@@ -2619,7 +2636,8 @@ class KnowledgeAssistant:
                     query,
                     document_filters=document_filters,
                     advanced_filters=advanced_filters,
-                    conversation_context=conversation_context
+                    conversation_context=conversation_context,
+                    owner_ids=owner_ids,
                 )
             except Exception as e:
                 print(f"⚠️ Multi-step reasoning failed: {e}, falling back to standard reasoning")
@@ -2671,7 +2689,8 @@ class KnowledgeAssistant:
             enhanced_query if is_followup else query, 
             k=k_value,  # Use intent-adjusted k value
             document_filters=document_filters,
-            advanced_filters=advanced_filters
+            advanced_filters=advanced_filters,
+            owner_ids=owner_ids,
         )
 
         best_relevance = best_source_relevance(sources)
